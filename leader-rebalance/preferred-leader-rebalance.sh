@@ -10,75 +10,65 @@ fi
 BOOTSTRAP_SERVER="$1"
 TOPIC_NAME="$2"
 TMP_FILE="/tmp/kafka-topic-description.txt"
-PARTITIONS_FILE="/tmp/partitions-to-reassign.json"
+TIMESTAMP=$(date +"%Y%m%d-%H%M%S")
+PARTITIONS_FILE="$(pwd)/${TOPIC_NAME}_partitions-to-reassign_${TIMESTAMP}.json"
 
 # 1. Coletar descrição do tópico
 kafka-topics --bootstrap-server "$BOOTSTRAP_SERVER" --describe --topic "$TOPIC_NAME" > "$TMP_FILE"
 
-# 2. Inicializar sets
-declare -A leaders_set
-declare -A isr_set
-declare -A replicas_set
+# 2. Inicializar flag
+rebalance_needed=false
 
-# 3. Extrair dados e popular sets
+# 3. Montar JSON apenas se necessário
+JSON_CONTENT="{\"partitions\": ["
+first_entry=true
+
+# 4. Processar cada partição
 while IFS= read -r line; do
   partition=$(echo "$line" | sed -E 's/.*Partition: ([0-9]+).*/\1/')
   leader=$(echo "$line" | sed -E 's/.*Leader: ([0-9]+).*/\1/')
   replicas=$(echo "$line" | sed -E 's/.*Replicas: ([0-9,]+).*/\1/' | tr -d '[:space:]')
   isr=$(echo "$line" | sed -E 's/.*Isr: ([0-9,]+).*/\1/' | tr -d '[:space:]')
 
-  leaders_set[$leader]=1
+  # Pega o líder preferencial (primeira réplica da lista)
+  preferred_leader=$(echo "$replicas" | cut -d',' -f1)
 
-  IFS=',' read -ra rep_arr <<< "$replicas"
-  for r in "${rep_arr[@]}"; do
-    [[ $r =~ ^[0-9]+$ ]] && replicas_set[$r]=1
-  done
+  # Caso 1: preferencial está no ISR e não é o líder atual → rebalance
+  if [[ "$isr" == *"$preferred_leader"* && "$leader" != "$preferred_leader" ]]; then
+    if [ "$first_entry" = true ]; then
+      JSON_CONTENT="$JSON_CONTENT {\"topic\": \"$TOPIC_NAME\", \"partition\": $partition}"
+      first_entry=false
+    else
+      JSON_CONTENT="$JSON_CONTENT, {\"topic\": \"$TOPIC_NAME\", \"partition\": $partition}"
+    fi
+    echo "[INFO] Partição $partition: líder atual=$leader, preferencial=$preferred_leader (no ISR) → será reeleita."
+    rebalance_needed=true
 
-  IFS=',' read -ra isr_arr <<< "$isr"
-  for i in "${isr_arr[@]}"; do
-    [[ $i =~ ^[0-9]+$ ]] && isr_set[$i]=1
-  done
+  # Caso 2: preferencial ainda não está no ISR
+  elif [[ "$isr" != *"$preferred_leader"* ]]; then
+    echo "[INFO] Partição $partition: líder preferencial=$preferred_leader ainda não está no ISR (ISR={$isr}). Sem rebalance."
+
+  # Caso 3: já está com o líder preferencial
+  else
+    echo "[DEBUG] Partição $partition: líder atual=$leader já é o preferencial ($preferred_leader). Nenhuma ação."
+  fi
 
 done < <(grep "Partition:" "$TMP_FILE")
 
-# 4. Verificar se todas as réplicas estão no ISR
-for r in "${!replicas_set[@]}"; do
-  if [[ -z "${isr_set[$r]}" ]]; then
-    echo "[WARN] Broker $r ainda não está no ISR. Aguardando sincronização..."
-    echo "[INFO] Abortando rebalanceamento. Ainda aguardando brokers entrarem no ISR."
-    exit 0
-  fi
-done
+JSON_CONTENT="$JSON_CONTENT ]}"
 
-# 5. Verificar se todos os brokers do ISR são líderes
-rebalance_needed=false
-for b in "${!isr_set[@]}"; do
-  if [[ -z "${leaders_set[$b]}" ]]; then
-    echo "[WARN] Broker $b está no ISR, mas não lidera nenhuma particao."
-    rebalance_needed=true
-  fi
-done
-
-# 6. Se necessário, montar JSON e executar rebalanceamento
+# 5. Executar eleição se necessário
 if $rebalance_needed; then
-  echo "{" > "$PARTITIONS_FILE"
-  echo "  \"partitions\": [" >> "$PARTITIONS_FILE"
-  grep "Partition:" "$TMP_FILE" | while read -r line; do
-    partition=$(echo "$line" | sed -E 's/.*Partition: ([0-9]+).*/\1/')
-    echo "    {\"topic\": \"$TOPIC_NAME\", \"partition\": $partition}," >> "$PARTITIONS_FILE"
-  done
-  sed -i '$ s/,$//' "$PARTITIONS_FILE"  # Remove última vírgula
-  echo "  ]" >> "$PARTITIONS_FILE"
-  echo "}" >> "$PARTITIONS_FILE"
-
-  echo "[INFO] Desbalanceamento detectado. Executando rebalanceamento de líderes para particoes."
+  echo "$JSON_CONTENT" > "$PARTITIONS_FILE"
+  echo "[INFO] Rebalanceamento necessário. Arquivo JSON gerado: $PARTITIONS_FILE"
+  cat "$PARTITIONS_FILE"
 
   kafka-leader-election \
     --bootstrap-server "$BOOTSTRAP_SERVER" \
     --election-type PREFERRED \
     --path-to-json-file "$PARTITIONS_FILE"
 else
-  echo "[INFO] Cluster já está balanceado. Nenhuma ação necessária."
+  echo "[INFO] Nenhuma partição precisa de rebalanceamento. Nada a fazer."
 fi
 
-rm -f "$TMP_FILE" "$PARTITIONS_FILE"
+rm -f "$TMP_FILE"
