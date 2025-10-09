@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 
-# Preferential Leader Election (multi-tópicos por prioridades em YAML)
+# Preferential Leader Election (multi-topics by priorities in YAML)
 # Author: Ian Mesquita (imesquit@redhat.com)
 
 set -euo pipefail
 
 if [ $# -ne 2 ]; then
-  echo "Formato correto: $0 <bootstrap-server> <arquivo-yaml>"
+  echo "Correct format: $0 <bootstrap-server> <yaml-file>"
   exit 1
 fi
 
@@ -14,7 +14,7 @@ BOOTSTRAP_SERVER="$1"
 YAML_FILE="$2"
 
 if [ ! -f "$YAML_FILE" ]; then
-  echo "[ERROR] Arquivo YAML não encontrado: $YAML_FILE"
+  echo "[ERROR] YAML file not found: $YAML_FILE"
   exit 1
 fi
 
@@ -26,11 +26,11 @@ process_topic() {
   local TIMESTAMP
   TIMESTAMP=$(date +"%Y%m%d-%H%M%S")
   local PARTITIONS_FILE
-  PARTITIONS_FILE="$(pwd)/${topic}_partitions-to-reassign_${TIMESTAMP}.json"
+  PARTITIONS_FILE="$(pwd)/${topic}_partitions-to-re-elect_${TIMESTAMP}.json"
 
-  echo "[INFO] Coletando descrição do tópico: $topic"
+  echo "[INFO] Collecting topic description: $topic"
   kafka-topics --bootstrap-server "$BOOTSTRAP_SERVER" --describe --topic "$topic" > "$TMP_FILE" || {
-    echo "[ERROR] Falha ao descrever o tópico '${topic}'. Pulando."
+    echo "[ERROR] Failed to describe topic '${topic}'. Skipping."
     rm -f "$TMP_FILE"
     return 1
   }
@@ -50,7 +50,7 @@ process_topic() {
     fi
 
     if [[ "$leader" == "-1" ]]; then
-      echo "[WARN] Partição $partition do tópico $topic sem líder atual (leader=-1). Pulando."
+      echo "[WARN] Partition $partition of topic $topic has no current leader (leader=-1). Skipping."
       continue
     fi
 
@@ -63,12 +63,12 @@ process_topic() {
       else
         JSON_CONTENT="$JSON_CONTENT, {\"topic\": \"$topic\", \"partition\": $partition}"
       fi
-      echo "[INFO] $topic p=$partition: líder atual=$leader, preferencial=$preferred_leader (no ISR) → marcar para eleição."
+      echo "[INFO] $topic p=$partition: current leader=$leader, preferred=$preferred_leader (in ISR) → marked for election."
       rebalance_needed=true
     elif [[ ",$isr," != *",${preferred_leader},"* ]]; then
-      echo "[INFO] $topic p=$partition: preferencial=$preferred_leader NÃO está no ISR (ISR={$isr}). Sem rebalance."
+      echo "[INFO] $topic p=$partition: preferred=$preferred_leader is NOT in ISR (ISR={$isr}). No rebalance needed."
     else
-      echo "[DEBUG] $topic p=$partition: líder atual=$leader já é o preferencial ($preferred_leader)."
+      echo "[DEBUG] $topic p=$partition: current leader=$leader is already the preferred ($preferred_leader)."
     fi
 
   done < <(grep "Partition:" "$TMP_FILE" || true)
@@ -77,7 +77,7 @@ process_topic() {
 
   if $rebalance_needed; then
     echo "$JSON_CONTENT" > "$PARTITIONS_FILE"
-    echo "[INFO] Rebalanceamento necessário em '$topic'. JSON gerado: $PARTITIONS_FILE"
+    echo "[INFO] Rebalance required for '$topic'. JSON generated: $PARTITIONS_FILE"
     cat "$PARTITIONS_FILE"
 
     kafka-leader-election \
@@ -85,18 +85,18 @@ process_topic() {
       --election-type PREFERRED \
       --path-to-json-file "$PARTITIONS_FILE"
   else
-    echo "[INFO] $topic: nenhuma partição precisa de rebalanceamento. Nada a fazer."
+    echo "[INFO] $topic: no partitions require rebalance. Nothing to do."
   fi
 
   rm -f "$TMP_FILE"
 }
 
 # ---------------------------
-# Parse simples do YAML:
-#   linha "N:" define prioridade N
-#   linhas "- nome-do-topico" listam tópicos dessa prioridade
-# Saída do awk: "PRIORIDADE TOPICO"
-# Ordena por prioridade e processa tópico a tópico.
+# Simple YAML parser:
+#   line "N:" defines priority N
+#   lines "- topic-name" list topics under that priority
+# AWK output: "PRIORITY TOPIC"
+# Sorts by priority and processes each topic sequentially.
 # ---------------------------
 awk '
   /^[[:space:]]*[0-9]+:[[:space:]]*$/ {
@@ -113,10 +113,10 @@ awk '
   fi
   echo ""
   echo "======================"
-  echo "[INFO] Prioridade $PRIORITY → tópico: $TOPIC"
+  echo "[INFO] Priority $PRIORITY - topic: $TOPIC"
   echo "======================"
   process_topic "$TOPIC" || true
 done
 
 echo ""
-echo "[INFO] Processamento finalizado."
+echo "[INFO] Processing completed."
